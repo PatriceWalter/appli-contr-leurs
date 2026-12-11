@@ -2244,28 +2244,36 @@ function personKey(person) {
     return JSON.stringify([clean(person.nom),clean(person.prenom)]);
 }
 function members(data) {
-    return Object.values(data || {}).filter(p => p && typeof p.nom === 'string' && p.nom.trim());
+    return Object.entries(data || {})
+        .filter(([, p]) => p && typeof p.nom === 'string' && p.nom.trim())
+        .map(([cardId, person]) => ({...person, cardId}));
 }
-async function changeCard(year, person, add) {
+function editableSeason(year) {
     const clock = seasonClock();
     if (year < clock.year || year > clock.last) throw Error('Cette saison est fermée à la saisie.');
-    const ref = dbCentral.ref(seasonPath(year));
+    return dbCentral.ref(seasonPath(year));
+}
+async function removeCard(year, person) {
+    const card = editableSeason(year).child(person.cardId);
+    const result = await card.transaction(current => {
+        if (current === null || (current.nom === person.nom && current.prenom === person.prenom)) return null;
+        // La ligne a été réattribuée depuis l’affichage du tableau.
+        return undefined;
+    }, undefined, false);
+    if (!result.committed) throw Error('Cette ligne a changé. Vérifiez la liste avant de réessayer.');
+}
+async function addCard(year, person) {
+    const ref = editableSeason(year);
     const key = personKey(person);
     const id = ref.push().key;
     await ref.once('value');
     const result = await ref.transaction(data => {
         const rows = {...(data || {})};
-        const existing = Object.keys(rows).filter(k => rows[k]?.nom && personKey(rows[k]) === key);
-        if (add) {
-            if (existing.length) return;
-            rows[id] = person;
-        } else {
-            if (!existing.length) return;
-            existing.forEach(k => delete rows[k]);
-        }
+        if (Object.values(rows).some(p => p?.nom && personKey(p) === key)) return;
+        rows[id] = person;
         return rows;
     }, undefined, false);
-    if (!result.committed) throw Error(add ? 'Cette carte existe déjà pour cette saison.' : 'Cette carte a déjà été retirée.');
+    if (!result.committed) throw Error('Cette carte existe déjà pour cette saison.');
 }
 let seasonRequest = 0;
 let seasonStamp = '';
@@ -2287,7 +2295,37 @@ function cardTable(target, rows, remove) {
         if (remove) {
             const button = document.createElement('button');
             button.textContent = 'Retirer'; button.type = 'button';
-            button.onclick = () => remove(person); row.insertCell().append(button);
+            const cell = row.insertCell();
+            const cancel = document.createElement('button');
+            cancel.type = 'button';
+            cancel.textContent = 'Annuler';
+            cancel.hidden = true;
+            const status = document.createElement('div');
+            status.setAttribute('role', 'status');
+            cancel.onclick = () => {
+                cancel.hidden = true;
+                button.textContent = 'Retirer';
+                status.textContent = '';
+                button.focus();
+            };
+            button.onclick = async () => {
+                if (cancel.hidden) {
+                    status.textContent = 'Retirer la carte de ' + person.nom + ' ' + (person.prenom || '') + ' ?';
+                    button.textContent = 'Confirmer';
+                    cancel.hidden = false;
+                    return;
+                }
+                button.disabled = cancel.disabled = true;
+                status.textContent = 'Retrait en cours…';
+                try {
+                    await remove(person);
+                } catch (e) {
+                    cancel.onclick();
+                    button.disabled = cancel.disabled = false;
+                    status.textContent = 'Retrait impossible. ' + e.message;
+                }
+            };
+            cell.append(button, cancel, status);
         }
     }
     box.append(table);
@@ -2315,9 +2353,9 @@ async function loadCartesValides() {
         const data = Object.fromEntries(entries);
         cardField('annualListTitle').textContent += ' (' + data[year].length + ')';
         cardTable('annualList',data[year],year < clock.year ? null : async person => {
-            if (!confirm('Retirer la carte '+year+' de '+person.nom+' '+(person.prenom||'')+' ?')) return;
-            try { await changeCard(year,person,false); await loadCartesValides(); }
-            catch(e) {cardField('cardStatus').textContent=e.message;}
+            await removeCard(year, person);
+            cardField('cardStatus').textContent = 'Carte ' + year + ' retirée pour ' + (person.prenom || '') + ' ' + person.nom + '.';
+            await loadCartesValides();
         });
         if (!data[clock.year-1]) cardField('doubleList').textContent='Comparaison disponible à partir de 2027 (premier registre : 2026).';
         else {
@@ -2335,7 +2373,7 @@ async function addCarteValide(event) {
     if (!person.nom || !person.prenom) return;
     const button = cardField('annualAdd'); button.disabled=true;
     try {
-        await changeCard(year,person,true);
+        await addCard(year,person);
         cardField('annualForm').reset();
         cardField('cardStatus').textContent='Carte '+year+' ajoutée pour '+person.prenom+' '+person.nom+'.';
         await loadCartesValides();
